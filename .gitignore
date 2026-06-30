@@ -1,0 +1,13 @@
+.DS_Store
+.ipynb_checkpoints/
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+
+# Julia generated files
+/deps/deps.jl
+/build/
+/docs/build/
+
+# Usually not tracked for a Julia package
+Manifest.toml
