@@ -1,13 +1,124 @@
+# t-SNE Example
+
+SNAP separates graph construction from optimization. This allows multiple optimization algorithms to reuse the same nearest-neighbor graph.
+
+## Build the Graph
+
+Construct the symmetric t-SNE affinity graph.
+
+```julia
+using SNAP
+
+E = SNAP.SparseNewtonTSNE.build_tsne_graph(
+    X;
+    T = Float32,
+    perplexity = 50,
+    k = 150,
+    graph_backend = :hnsw,
+    verbose = true,
+)
+```
+
+The graph only needs to be constructed once and can be reused for multiple optimization runs.
+
+---
+
+## Optimize the Embedding
+
+```julia
+Y_snap, history = SNAP.SparseNewtonTSNE.sparse_newton_tsne_optimize(
+    X,
+    E;
+    T = Float32,
+
+    init = :pca,
+    maxiter = 100,
+
+    stop_lying_iter = 3,
+    early_exag = 12.0,
+
+    mu = 1e-3,
+
+    Kcg = 10,
+    cg_tol = 1e-2,
+    cg_maxit = 30,
+    warm = true,
+
+    repulsive_method = :fft,
+
+    fft_nip = 3,
+    fft_intervals_per_integer = 1.0,
+    fft_min_num_intervals = 50,
+
+    verbose = true,
+    log_every = 10,
+)
+```
+
+The returned values are
+
+```julia
+Y_snap
+history
+```
+
+where
+
+- `Y_snap` is the final two-dimensional embedding;
+- `history` stores intermediate embeddings recorded during optimization.
+
+---
+
+## One-Line Interface
+
+For convenience, graph construction and optimization can be performed together.
+
+```julia
+Y_snap, history = SNAP.SparseNewtonTSNE.sparse_newton_tsne(
+    X;
+    T = Float32,
+
+    perplexity = 50,
+    k = 150,
+
+    init = :pca,
+
+    maxiter = 100,
+    stop_lying_iter = 3,
+    early_exag = 12.0,
+
+    mu = 1e-3,
+
+    Kcg = 10,
+    cg_tol = 1e-2,
+    cg_maxit = 30,
+
+    repulsive_method = :fft,
+)
+```
+
+Internally, this is equivalent to
+
+```julia
+E = SNAP.SparseNewtonTSNE.build_tsne_graph(...)
+
+Y_snap, history = SNAP.SparseNewtonTSNE.sparse_newton_tsne_optimize(
+    X,
+    E;
+    ...
+)
+```
+
+---
+
 # Evaluation Metrics
 
-SNAP provides a unified framework for evaluating optimization quality, neighborhood preservation, geometric fidelity, and computational efficiency of two-dimensional embeddings.
-
-The following example evaluates a t-SNE embedding.
+SNAP provides a unified framework for evaluating optimization quality, neighborhood preservation, geometric fidelity, and computational efficiency of low-dimensional embeddings.
 
 ```julia
 metrics = SNAP.evaluate_tsne_solution(
     X,
-    Y;
+    Y_snap;
     perplexity = 50,
     runtime = runtime,
     k = 15,
@@ -21,16 +132,7 @@ metrics = SNAP.evaluate_tsne_solution(
 )
 ```
 
-where
-
-- `X` is the original high-dimensional dataset;
-- `Y` is the two-dimensional embedding.
-
-The returned object contains optimization statistics, neighborhood preservation metrics, geometric quality measures, and runtime information.
-
----
-
-# Returned Metrics
+The returned object contains
 
 ```julia
 metrics.loss
@@ -48,23 +150,21 @@ metrics.runtime_sec
 
 ---
 
-# Optimization Objective
+## KL Divergence
 
 ```julia
 metrics.loss
 ```
 
-returns the evaluated **t-SNE KL divergence**
+returns the evaluated t-SNE objective
 
 $begin:math:display$
 \\mathrm\{KL\}\(P\\\|Q\)\.
 $end:math:display$
 
-Lower values indicate better optimization of the t-SNE objective.
+Smaller values indicate better optimization.
 
 ---
-
-# Local Neighborhood Metrics
 
 ## Trustworthiness
 
@@ -74,7 +174,7 @@ metrics.trustworthiness
 
 Measures whether the embedding introduces false neighbors.
 
-Values lie in **[0,1]**, and larger values indicate fewer severe false neighbors.
+Values lie in **[0,1]**, with larger values indicating better local structure preservation.
 
 ---
 
@@ -84,9 +184,9 @@ Values lie in **[0,1]**, and larger values indicate fewer severe false neighbors
 metrics.continuity
 ```
 
-Measures whether true high-dimensional neighbors remain close after embedding.
+Measures whether original neighbors remain close after embedding.
 
-Values lie in **[0,1]**, and larger values indicate better preservation.
+Higher values are better.
 
 Trustworthiness and continuity are complementary:
 
@@ -103,8 +203,6 @@ metrics.knn_preservation
 
 Measures the exact overlap between the original and embedded top-`k` neighborhoods.
 
-Values lie in **[0,1]**.
-
 For example,
 
 ```
@@ -118,9 +216,7 @@ means that approximately
 15 × 0.40 ≈ 6
 ```
 
-original nearest neighbors remain in the embedded top-15 neighborhood.
-
-This metric is stricter than trustworthiness and continuity.
+original nearest neighbors remain among the first 15 embedded neighbors.
 
 ---
 
@@ -130,7 +226,7 @@ This metric is stricter than trustworthiness and continuity.
 metrics.neighborhood_recall
 ```
 
-Measures whether the original top-`k` neighbors remain inside a larger low-dimensional neighborhood.
+Measures whether the original top-`k` neighbors remain inside a larger embedded neighborhood.
 
 For example,
 
@@ -145,9 +241,7 @@ computes
 Recall(15@50)
 ```
 
-which measures the fraction of the original 15 nearest neighbors that remain within the first 50 neighbors in the embedding.
-
-If kNN preservation decreases slightly while Recall(15@50) remains high, the neighbors are still nearby but have undergone minor rank rearrangements.
+A high Recall(15@50) together with a lower kNN preservation indicates that neighbors have undergone only minor rank changes rather than being completely lost.
 
 ---
 
@@ -159,11 +253,7 @@ metrics.lcmc
 
 The Local Continuity Meta-Criterion corrects kNN preservation by subtracting the overlap expected under a random embedding.
 
-For the same dataset and neighborhood size, LCMC and kNN preservation induce the same ordering of embedding methods.
-
 ---
-
-# Global Geometry
 
 ## Distance Rank Correlation
 
@@ -173,17 +263,17 @@ metrics.distance_rank_correlation
 
 Measures the Spearman correlation between sampled pairwise distance rankings in the original and embedded spaces.
 
-Values lie in **[-1,1]**.
-
-Higher values indicate better preservation of medium- and long-range geometry.
+Values lie in **[-1,1]**, with larger values indicating better preservation of medium- and long-range geometry.
 
 ---
 
-# Runtime
+## Runtime
 
 ```julia
 metrics.runtime_sec
 ```
+
+Reports the optimization runtime.
 
 Embedding quality should always be interpreted together with computational cost.
 
@@ -214,7 +304,7 @@ No single metric completely characterizes an embedding.
 
 ---
 
-# Example
+# Example Comparison Table
 
 ```julia
 using DataFrames
@@ -254,10 +344,39 @@ metrics_table = DataFrame(
 display(metrics_table)
 ```
 
-For fair comparisons, all methods should use the same
+---
+
+# Benchmarking
+
+Use `BenchmarkTools.jl` to benchmark the optimization routine while reusing the precomputed graph.
 
 ```julia
-metric_seed
-```
+using BenchmarkTools
 
-together with identical sampling parameters.
+@btime SNAP.SparseNewtonTSNE.sparse_newton_tsne_optimize(
+    $X,
+    $E;
+    T = Float32,
+
+    init = :pca,
+
+    maxiter = 100,
+
+    stop_lying_iter = 3,
+    early_exag = 12.0,
+
+    mu = 1e-3,
+
+    Kcg = 10,
+    cg_tol = 1e-2,
+    cg_maxit = 30,
+
+    repulsive_method = :fft,
+
+    fft_nip = 3,
+    fft_intervals_per_integer = 1.0,
+    fft_min_num_intervals = 50,
+
+    verbose = false,
+)
+```
