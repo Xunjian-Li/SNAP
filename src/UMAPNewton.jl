@@ -2,6 +2,8 @@ module UMAPNewton
 
 using Random
 using Statistics
+using SparseArrays
+using Arpack
 using LinearAlgebra
 using Printf
 using FFTW
@@ -13,9 +15,19 @@ using ..GraphBuilderRunner
 
 @inline _graphbuilder_module() = GraphBuilderRunner
 
-export sparse_newton, fit_ab
+export sparse_newton,
+       fit_ab,
+       expected_umap_loss,
+       knn_preservation,
+       neighborhood_recall,
+       sampled_trustworthiness,
+       sampled_continuity,
+       sampled_distance_rank_correlation,
+       evaluate_umap_solution,
+       benchmark_umap_method,
+       compare_umap_solutions
 
-const ENABLE_TIMING = false
+const ENABLE_TIMING = true
 
 macro _timeit(to, label, body)
     if ENABLE_TIMING
@@ -1783,163 +1795,566 @@ function build_umap_graph(
     return E
 end
 
+function spectral_embedding(
+    E::Edges{T};
+    ndim::Int = 2,
+    scale::Real = 10.0,
+    noise::Real = 1e-4,
+    seed::Union{Nothing,Int} = nothing,
+    eig_tol::Real = sqrt(eps(T)),
+    eig_maxiter::Int = 3000,
+) where {T<:AbstractFloat}
+
+    ndim == 2 || throw(
+        ArgumentError("UMAPNewton currently supports only ndim=2.")
+    )
+
+    n = E.n
+
+    n > ndim || throw(
+        ArgumentError("spectral initialization requires n > ndim")
+    )
+
+    ne = length(E.src)
+
+    ne > 0 || throw(
+        ArgumentError("spectral initialization requires at least one edge")
+    )
+
+    I = Vector{Int}(undef, 2ne)
+    J = Vector{Int}(undef, 2ne)
+    V = Vector{T}(undef, 2ne)
+
+    @inbounds for k in 1:ne
+        i = E.src[k]
+        j = E.dst[k]
+        w = E.wt[k]
+
+        I[2k - 1] = i
+        J[2k - 1] = j
+        V[2k - 1] = w
+
+        I[2k] = j
+        J[2k] = i
+        V[2k] = w
+    end
+
+    W = sparse(I, J, V, n, n)
+
+    degree = vec(sum(W; dims=2))
+    dinvsqrt = similar(degree)
+
+    @inbounds for i in 1:n
+        di = degree[i]
+
+        dinvsqrt[i] =
+            isfinite(di) && di > zero(T) ?
+            inv(sqrt(di)) :
+            zero(T)
+    end
+
+    rows  = rowvals(W)
+    valsW = nonzeros(W)
+
+    @inbounds for j in 1:n
+        dj = dinvsqrt[j]
+
+        for p in nzrange(W, j)
+            i = rows[p]
+            valsW[p] *= dinvsqrt[i] * dj
+        end
+    end
+
+    vals, vecs, nconv, _, _, _ = Arpack.eigs(
+        Symmetric(W);
+        nev = ndim + 1,
+        which = :LR,
+        tol = T(eig_tol),
+        maxiter = eig_maxiter,
+    )
+
+    nconv >= ndim + 1 || error(
+        "Spectral eigensolver converged only $nconv eigenpairs"
+    )
+
+    perm = sortperm(real.(vals); rev=true)
+    Y = Matrix{T}(real.(vecs[:, perm[2:(ndim + 1)]]))
+
+    @inbounds for j in 1:ndim
+        _, idx = findmax(abs, view(Y, :, j))
+
+        if Y[idx, j] < zero(T)
+            @views Y[:, j] .*= -one(T)
+        end
+    end
+
+    center!(Y)
+
+    ymax = maximum(abs, Y)
+
+    if isfinite(ymax) && ymax > zero(T)
+        Y .*= T(scale) / ymax
+    end
+
+    noisef = T(noise)
+
+    if noisef > zero(T)
+        rng = seed === nothing ?
+              Random.default_rng() :
+              Random.MersenneTwister(seed)
+
+        Y .+= noisef .* randn(rng, T, n, ndim)
+        center!(Y)
+    end
+
+    all(isfinite, Y) || error(
+        "Spectral initialization produced NaN or Inf"
+    )
+
+    return Y
+end
+
+function initialize_embedding(
+    Xf::Matrix{T},
+    E::Edges{T};
+    init::Symbol = :spectral,
+    init_scale::Real = 1e-4,
+    pca_scale::Real = 1e-2,
+    spectral_scale::Real = 10.0,
+    spectral_noise::Real = 1e-4,
+    seed::Union{Nothing,Int} = nothing,
+    Y0::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
+) where {T<:AbstractFloat}
+
+    n, d = size(Xf)
+
+    if init === :spectral
+        spectral_scale > 0 || throw(
+            ArgumentError(
+                "spectral_scale must be positive when init=:spectral."
+            )
+        )
+
+        spectral_noise >= 0 || throw(
+            ArgumentError(
+                "spectral_noise must be nonnegative."
+            )
+        )
+
+        return spectral_embedding(
+            E;
+            ndim = 2,
+            scale = spectral_scale,
+            noise = spectral_noise,
+            seed = seed,
+        )
+
+    elseif init === :pca
+        d >= 2 || throw(
+            ArgumentError(
+                "PCA initialization requires at least two input dimensions."
+            )
+        )
+
+        pca_scalef = T(pca_scale)
+
+        pca_scalef > zero(T) || throw(
+            ArgumentError(
+                "pca_scale must be positive when init=:pca."
+            )
+        )
+
+        Y = Matrix{T}(pca(Xf, 2))
+        center!(Y)
+        Y .*= pca_scalef
+
+        return Y
+
+    elseif init === :random
+        init_scalef = T(init_scale)
+
+        init_scalef > zero(T) || throw(
+            ArgumentError(
+                "init_scale must be positive when init=:random."
+            )
+        )
+
+        rng = seed === nothing ?
+              Random.default_rng() :
+              Random.MersenneTwister(seed)
+
+        Y = init_scalef .* randn(rng, T, n, 2)
+        center!(Y)
+
+        return Y
+
+    elseif init === :provided
+        Y0 === nothing && throw(
+            ArgumentError(
+                "Y0 must be supplied when init=:provided."
+            )
+        )
+
+        size(Y0) == (n, 2) || throw(
+            ArgumentError(
+                "Y0 must have size ($n, 2); received $(size(Y0))."
+            )
+        )
+
+        Y = Matrix{T}(Y0)
+
+        all(isfinite, Y) || throw(
+            ArgumentError(
+                "Y0 contains NaN or Inf."
+            )
+        )
+
+        center!(Y)
+
+        return Y
+
+    else
+        throw(
+            ArgumentError(
+                "Unsupported init=$(repr(init)). " *
+                "Use :spectral, :pca, :random, or :provided."
+            )
+        )
+    end
+end
+
+
 function sparse_newton_optimize(
     X::AbstractMatrix{<:Real},
     E::Edges;
-    T::Type{<:AbstractFloat}=Float64,
-    device::Symbol=:cpu,
-    min_dist::Real=0.1,
-    spread::Real=1.0,
-    a::Union{Nothing,Real}=nothing,
-    b::Union{Nothing,Real}=nothing,
-    gamma::Union{Nothing,Real}=nothing,
-    maxiter::Int=35,
-    mu::Real=0.0,
-    amax::Real=10.0,
-    step_cap::Real=Inf,
-    cg_tol::Real=1e-2,
-    cg_maxit::Int=50,
-    warm::Bool=true,
-    gtol::Real=1e-6,
-    eps0::Real=1e-4,
-    mu_rel::Real=1e-2,
-    mu_min::Real=1e-10,
-    mu_max::Real=1e2,
-    d2_floor::Real=1e-12,
-    Kcg::Int=10,
-    pcg_graph::Symbol=:full,
-    seed::Union{Nothing,Int}=nothing,
-    verbose::Bool=true,
-    log_every::Int=10,
-    save_history::Bool=false,
-    fft_nip::Int=3,
-    fft_target_box_width::Real=0.2,
-    fft_min_num_intervals::Int=50,
-    fftw_threads::Union{Nothing,Int}=1,
-    timeoutput::Bool=true,
-    to::Union{Nothing,TimerOutput}=nothing,
-    show_timer::Bool=true,
-    reset_timer::Bool=false,
+    T::Type{<:AbstractFloat} = Float64,
+    device::Symbol = :cpu,
+
+    init::Symbol = :spectral,
+    init_scale::Real = 1e-4,
+    pca_scale::Real = 1e-2,
+    spectral_scale::Real = 10.0,
+    spectral_noise::Real = 1e-4,
+    Y0::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
+
+    min_dist::Real = 0.1,
+    spread::Real = 1.0,
+    a::Union{Nothing,Real} = nothing,
+    b::Union{Nothing,Real} = nothing,
+
+    # User-facing unscaled parameters:
+    # internal gamma = gamma / n
+    # internal mu    = mu / n
+    gamma::Real = 5.0,
+    mu::Real = 0.0,
+
+    maxiter::Int = 35,
+    amax::Real = 10.0,
+    step_cap::Real = Inf,
+    cg_tol::Real = 1e-2,
+    cg_maxit::Int = 50,
+    warm::Bool = true,
+    gtol::Real = 1e-6,
+    eps0::Real = 1e-3,
+    mu_rel::Real = 1e-2,
+    mu_min::Real = 1e-10,
+    mu_max::Real = 1e2,
+    d2_floor::Real = 1e-12,
+    Kcg::Int = 10,
+    pcg_graph::Symbol = :full,
+    seed::Union{Nothing,Int} = nothing,
+    verbose::Bool = true,
+    log_every::Int = 10,
+    save_history::Bool = false,
+    fft_nip::Int = 3,
+    fft_target_box_width::Real = 0.2,
+    fft_min_num_intervals::Int = 50,
+    fftw_threads::Union{Nothing,Int} = 1,
+    timeoutput::Bool = true,
+    to::Union{Nothing,TimerOutput} = nothing,
+    show_timer::Bool = true,
+    reset_timer::Bool = false,
 )
     Xf = Matrix{T}(X)
     n, d = size(Xf)
-    E.n == n || error("Graph size E.n=$(E.n) does not match size(X,1)=$n.")
-    # If the graph was built in Float64 but optimization uses Float32, convert weights.  
+
+    n > 0 || throw(ArgumentError("X must contain at least one sample."))
+
+    E.n == n || throw(
+        ArgumentError(
+            "Graph size E.n=$(E.n) does not match size(X, 1)=$n."
+        )
+    )
+
+    gamma >= 0 || throw(ArgumentError("gamma must be nonnegative."))
+    mu >= 0 || throw(ArgumentError("mu must be nonnegative."))
+    maxiter >= 0 || throw(ArgumentError("maxiter must be nonnegative."))
+    cg_maxit > 0 || throw(ArgumentError("cg_maxit must be positive."))
+    Kcg > 0 || throw(ArgumentError("Kcg must be positive."))
+    log_every > 0 || throw(ArgumentError("log_every must be positive."))
+
+    pcg_graph in (:topk, :full) || throw(
+        ArgumentError(
+            "Unsupported pcg_graph=$pcg_graph. Use :topk or :full."
+        )
+    )
     
-    ne = length(E.src)
-    Eopt = Edges{T}(E.n, copy(E.src), copy(E.dst), Vector{T}(E.wt), zeros(T, ne), zeros(T, E.n), zeros(T, ne))
-    
-    @inbounds @simd for k in eachindex(Eopt.wt)
-        Eopt.wt[k] *= T(12.0)
+    init in (:spectral, :pca, :random, :provided) || throw(
+        ArgumentError(
+            "Unsupported init=$(repr(init)). " *
+            "Use :spectral, :pca, :random, or :provided."
+        )
+    )
+
+    if init === :spectral
+        spectral_scale > 0 || throw(
+            ArgumentError(
+                "spectral_scale must be positive when init=:spectral."
+            )
+        )
+
+        spectral_noise >= 0 || throw(
+            ArgumentError(
+                "spectral_noise must be nonnegative when init=:spectral."
+            )
+        )
+
+    elseif init === :random
+        init_scale > 0 || throw(
+            ArgumentError(
+                "init_scale must be positive when init=:random."
+            )
+        )
+
+    elseif init === :pca
+        pca_scale > 0 || throw(
+            ArgumentError(
+                "pca_scale must be positive when init=:pca."
+            )
+        )
+
+    elseif init === :provided
+        Y0 === nothing && throw(
+            ArgumentError(
+                "Y0 must be supplied when init=:provided."
+            )
+        )
     end
-    
-    
-    _to = (ENABLE_TIMING && timeoutput) ? (to === nothing ? TimerOutput() : to) : nothing
+
+    # Convert the graph weights to optimization precision T.
+    ne = length(E.src)
+
+    Eopt = Edges{T}(
+        E.n,
+        copy(E.src),
+        copy(E.dst),
+        Vector{T}(E.wt),
+        zeros(T, ne),
+        zeros(T, E.n),
+        zeros(T, ne),
+    )
+
+    # Early exaggeration.
+    exag_factor = T(12.0)
+
+    @inbounds @simd for k in eachindex(Eopt.wt)
+        Eopt.wt[k] *= exag_factor
+    end
+
+    _to = if ENABLE_TIMING && timeoutput
+        to === nothing ? TimerOutput() : to
+    else
+        nothing
+    end
+
     _to !== nothing && reset_timer && reset_timer!(_to)
-    seed !== nothing && Random.seed!(seed)
-    gf = gamma === nothing ? T(5.0) / T(n) : T(gamma)
-    nth_fft = fftw_threads === nothing ? Threads.nthreads() : fftw_threads
-    FFTW.set_num_threads(max(1, nth_fft))
-    verbose && @printf("FFTW threads = %d\n", max(1, nth_fft))
+
+    # User supplies unscaled coefficients. Scale them exactly once here.
+    gf = T(gamma) / T(n)
+    muf = T(mu) / T(n)
+
+    nth_fft = fftw_threads === nothing ?
+              Threads.nthreads() :
+              Int(fftw_threads)
+
+    nth_fft = max(1, nth_fft)
+    FFTW.set_num_threads(nth_fft)
+
+    verbose && @printf(
+        "FFTW threads = %d\n",
+        nth_fft,
+    )
 
     local af::T
     local bf::T
-    af, bf = (a === nothing || b === nothing) ? fit_ab(T, spread, min_dist) : (T(a), T(b))
-    muf       = T(mu)
+
+    if a === nothing || b === nothing
+        af, bf = fit_ab(T, spread, min_dist)
+    else
+        af, bf = T(a), T(b)
+    end
+
     eps0f     = T(eps0)
     d2_floorf = T(d2_floor)
     amaxf     = T(amax)
     cg_tolf   = T(cg_tol)
     gtolf     = T(gtol)
     step_capf = T(step_cap)
-    mu_relf = T(mu_rel)
-    mu_minf = T(mu_min)
-    mu_maxf = T(mu_max)
+    mu_relf   = T(mu_rel)
+    mu_minf   = T(mu_min)
+    mu_maxf   = T(mu_max)
 
     # ------------------------------------------------------------
-    # Build optimization structures from precomputed graph
+    # Build optimization structures from the precomputed graph
     # ------------------------------------------------------------
     local RG::RowGraph{T}
     local Ecg::Edges{T}
     local Gcg::PCGRowGraph{T}
     local n_cg_edges::Int
+
     RG = build_rowgraph(Eopt)
 
     @_timeit _to "prep:pcg_graph" begin
         if pcg_graph === :topk
-            ei_cg, ej_cg, w_cg = build_cg_edges_topk(Eopt, Kcg; combine=:max)
+            ei_cg, ej_cg, w_cg = build_cg_edges_topk(
+                Eopt,
+                Kcg;
+                combine = :max,
+            )
+
             Ecg = Edges(n, ei_cg, ej_cg, w_cg)
             n_cg_edges = length(ei_cg)
-        elseif pcg_graph === :full
-            # Use the original UMAP/KNN graph directly for PCG.
-            # Make a separate Edges object so that PCG caches do not interfere with Eopt caches.
+
+        else  # pcg_graph === :full
             necg = length(Eopt.src)
-            Ecg = Edges{T}(n, copy(Eopt.src), copy(Eopt.dst), copy(Eopt.wt), zeros(T, necg), zeros(T, n), zeros(T, necg))
+
+            Ecg = Edges{T}(
+                n,
+                copy(Eopt.src),
+                copy(Eopt.dst),
+                copy(Eopt.wt),
+                zeros(T, necg),
+                zeros(T, n),
+                zeros(T, necg),
+            )
+
             n_cg_edges = necg
-        else
-            error("unsupported pcg_graph=$pcg_graph. Use :topk or :full.")
         end
+
         Gcg = build_pcg_rowgraph(Ecg)
     end
-    
+
     assemble_ws = AssembleWS(T, n)
+
     # ------------------------------------------------------------
-    # Initialization only. PCA is not used as data preprocessing here.
-    # X is assumed to be already preprocessed features, e.g. PCA scores.
+    # Initialization
     # ------------------------------------------------------------
     local Y::Matrix{T}
-    @_timeit _to "prep:init" begin
-        Y0 = pca(Xf, 2)
-        Y  = copy(Y0)
-        center!(Y)
-        Y .*= T(1e-2)
-    end
     
+    @_timeit _to "prep:init" begin
+        Y = initialize_embedding(
+            Xf,
+            Eopt;
+            init = init,
+            init_scale = init_scale,
+            pca_scale = pca_scale,
+            spectral_scale = spectral_scale,
+            spectral_noise = spectral_noise,
+            seed = seed,
+            Y0 = Y0,
+        )
+    end
+
     fft_cache = FFTCache(
-        T, n;
-        nip = fft_nip, target_box_width = fft_target_box_width,
-        min_num_intervals = fft_min_num_intervals, a = af, b = bf, eps0 = eps0f, d2_floor = d2_floorf
+        T,
+        n;
+        nip = fft_nip,
+        target_box_width = fft_target_box_width,
+        min_num_intervals = fft_min_num_intervals,
+        a = af,
+        b = bf,
+        eps0 = eps0f,
+        d2_floor = d2_floorf,
     )
     
     verbose && @printf(
-        "Optimization: n=%d d=%d T=%s device=%s a=%.4f b=%.4f gamma=%.2e mu=%.1e eps0=%.1e d2_floor=%.1e method=fft pcg=edge-csr-diag threads=%d\n",
-        n, d, string(T), String(device), af, bf, gf, muf, eps0f, d2_floorf, Threads.nthreads(),
+        "Optimization: n=%d d=%d T=%s device=%s init=%s init_scale=%.1e pca_scale=%.1e spectral_scale=%.1e spectral_noise=%.1e a=%.4f b=%.4f gamma_input=%.2e gamma_internal=%.2e mu_input=%.1e mu_internal=%.1e eps0=%.1e d2_floor=%.1e method=fft pcg=edge-csr-diag threads=%d\n",
+        n,
+        d,
+        string(T),
+        String(device),
+        String(init),
+        Float64(init_scale),
+        Float64(pca_scale),
+        Float64(spectral_scale),
+        Float64(spectral_noise),
+        af,
+        bf,
+        Float64(gamma),
+        Float64(gf),
+        Float64(mu),
+        Float64(muf),
+        Float64(eps0f),
+        Float64(d2_floorf),
+        Threads.nthreads(),
     )
-    verbose && println("edges=$(length(Eopt.src)), CG edges=$(n_cg_edges), pcg_graph=$pcg_graph")
 
-    nd    = 2n
+    verbose && println(
+        "edges=$(length(Eopt.src)), CG edges=$(n_cg_edges), pcg_graph=$pcg_graph"
+    )
+
+    nd = 2n
+
     grad  = zeros(T, n, 2)
     Grep  = zeros(T, n, 2)
     Grep1 = zeros(T, n, 2)
     Ytmp  = zeros(T, n, 2)
+
     gvec  = zeros(T, nd)
     bvec  = zeros(T, nd)
     delta = zeros(T, nd)
+
     pcg_state = EdgePCGState(T, nd)
     clip_ws   = ClipWS(T, n)
+
     hist = Matrix{T}[]
-    local al   = zero(T)
-    local info = (gTd=zero(T), dTHd=zero(T), qs=zero(T), qd=zero(T), h=zero(T))
+
+    local al = zero(T)
+
+    local info = (
+        gTd  = zero(T),
+        dTHd = zero(T),
+        qs   = zero(T),
+        qd   = zero(T),
+        h    = zero(T),
+    )
 
     @_timeit _to "Optimization" begin
         for it in 1:maxiter
-            
-            
+
+            # Turn early exaggeration off at iteration 5.
             if it == 5
                 @inbounds @simd for k in eachindex(Eopt.wt)
-                    Eopt.wt[k] /= T(12.0)
+                    Eopt.wt[k] /= exag_factor
                 end
 
-                # Rebuild the attractive row graph, because RG.wt_adj copied Eopt.wt.
+                # RG owns copied weights, so it must be rebuilt.
                 RG = build_rowgraph(Eopt)
 
-                # Rebuild the PCG graph, because Ecg.wt also copied the exaggerated weights.
+                # Ecg also owns copied weights, so rebuild it.
                 if pcg_graph === :topk
-                    ei_cg, ej_cg, w_cg = build_cg_edges_topk(Eopt, Kcg; combine=:max)
+                    ei_cg, ej_cg, w_cg = build_cg_edges_topk(
+                        Eopt,
+                        Kcg;
+                        combine = :max,
+                    )
+
                     Ecg = Edges(n, ei_cg, ej_cg, w_cg)
                     n_cg_edges = length(ei_cg)
-                elseif pcg_graph === :full
+
+                else  # pcg_graph === :full
                     necg = length(Eopt.src)
+
                     Ecg = Edges{T}(
                         n,
                         copy(Eopt.src),
@@ -1949,24 +2364,45 @@ function sparse_newton_optimize(
                         zeros(T, n),
                         zeros(T, necg),
                     )
+
                     n_cg_edges = necg
                 end
 
                 Gcg = build_pcg_rowgraph(Ecg)
 
-                verbose && @printf("    early exaggeration off at it=%d; rebuilt RG and PCG graph\n", it)
-            end
-            
-            @_timeit _to "iter:att" begin
-                attractive_grad_rowwise!(
-                    grad, RG, Eopt, Y, af, bf, gf; eps0=eps0f, d2_floor=d2_floorf
+                verbose && @printf(
+                    "    early exaggeration off at it=%d; rebuilt RG and PCG graph\n",
+                    it,
                 )
             end
+
+            @_timeit _to "iter:att" begin
+                attractive_grad_rowwise!(
+                    grad,
+                    RG,
+                    Eopt,
+                    Y,
+                    af,
+                    bf,
+                    gf;
+                    eps0 = eps0f,
+                    d2_floor = d2_floorf,
+                )
+            end
+
             @_timeit _to "iter:rep" begin
                 if abs(gf) > T(1e-30)
                     repulsive_fft!(
-                        fft_cache, Grep, Y, af, bf, gf; eps0=eps0f, d2_floor=d2_floorf
+                        fft_cache,
+                        Grep,
+                        Y,
+                        af,
+                        bf,
+                        gf;
+                        eps0 = eps0f,
+                        d2_floor = d2_floorf,
                     )
+
                     @inbounds for i in 1:n
                         grad[i, 1] += Grep[i, 1]
                         grad[i, 2] += Grep[i, 2]
@@ -1975,165 +2411,257 @@ function sparse_newton_optimize(
                     fill!(Grep, zero(T))
                 end
             end
+
             @_timeit _to "iter:pack_rhs" begin
                 mat2vec!(gvec, grad)
                 remove_mean!(gvec)
+
                 neg_copy_vec!(bvec, gvec)
                 remove_mean!(bvec)
             end
+
             @_timeit _to "iter:PCG:assemble" begin
                 Ecg, muf, medD = update_sq_build_prec_and_alpha_parallel!(
-                    Ecg, Y, af, bf, gf, assemble_ws;
+                    Ecg,
+                    Y,
+                    af,
+                    bf,
+                    gf,
+                    assemble_ws;
                     mu_rel = mu_relf,
                     mu_min = mu_minf,
                     mu_max = mu_maxf,
                     eps0 = eps0f,
                     d2_floor = d2_floorf,
                 )
+
                 fill_alpha_dir!(Gcg, Ecg)
             end
+
             @_timeit _to "iter:PCG:solve" begin
                 it == 1 && fill!(delta, zero(T))
-                pcg_solve!(delta, Gcg, Ecg, bvec, muf;
-                    state=pcg_state, reltol=cg_tolf, maxiter=cg_maxit, initially_zero=!(warm && it > 1)
+
+                pcg_solve!(
+                    delta,
+                    Gcg,
+                    Ecg,
+                    bvec,
+                    muf;
+                    state = pcg_state,
+                    reltol = cg_tolf,
+                    maxiter = cg_maxit,
+                    initially_zero = !(warm && it > 1),
                 )
             end
+
             @_timeit _to "iter:clip_step" begin
                 remove_mean!(delta)
-                clip!(delta, n, clip_ws; cap=step_capf)
+                clip!(delta, n, clip_ws; cap = step_capf)
             end
+
             @_timeit _to "iter:linesearch_FD" begin
                 al, info = linesearch!(
-                    gvec, delta, Eopt, Y, Grep, Grep1, Ytmp,
-                    af, bf, gf, muf, fft_cache, assemble_ws.tls_qs;
-                    amax=amaxf, eps0=eps0f, d2_floor=d2_floorf
+                    gvec,
+                    delta,
+                    Eopt,
+                    Y,
+                    Grep,
+                    Grep1,
+                    Ytmp,
+                    af,
+                    bf,
+                    gf,
+                    muf,
+                    fft_cache,
+                    assemble_ws.tls_qs;
+                    amax = amaxf,
+                    eps0 = eps0f,
+                    d2_floor = d2_floorf,
                 )
             end
+
             @_timeit _to "iter:update_Y" begin
                 step!(Y, al, delta)
                 center!(Y)
+
                 mx = maximum(abs, Y)
-                mx > T(1e3) && (Y .*= T(1e3) / mx)
-                all(isfinite, Y) || begin
-                    @warn "iter=$it: NaN/Inf, reset"
+
+                if mx > T(1e3)
+                    Y .*= T(1e3) / mx
+                end
+
+                if !all(isfinite, Y)
+                    @warn "iter=$it: NaN/Inf detected; resetting embedding."
                     fill!(Y, zero(T))
                 end
             end
-            
-            if verbose && (it % log_every == 0 || it == maxiter || it == 1)
+
+            ginf = maximum(abs, grad)
+
+            if verbose &&
+               (it % log_every == 0 || it == maxiter || it == 1)
+
                 @_timeit _to "iter:monitor" begin
                     save_history && push!(hist, copy(Y))
-                    ginf = maximum(abs, grad)
+
                     @printf(
                         "it=%4d |g|=%.2e α=%.2e μ=%.2e gTd=%.2e dHd=%.2e (qs=%.1e qd=%.1e h=%.1e) M=%d P=%d\n",
-                        it, ginf, al, muf, info.gTd, info.dTHd, info.qs, info.qd, info.h, fft_cache.M, fft_cache.P
+                        it,
+                        Float64(ginf),
+                        Float64(al),
+                        Float64(muf),
+                        Float64(info.gTd),
+                        Float64(info.dTHd),
+                        Float64(info.qs),
+                        Float64(info.qd),
+                        Float64(info.h),
+                        fft_cache.M,
+                        fft_cache.P,
                     )
                 end
             end
-            maximum(abs, grad) < gtolf && break
+
+            ginf < gtolf && break
         end
     end
+
     _to !== nothing && show_timer && show(_to)
+
     Yout = _to_output_device(Y, device)
+
     return Yout, hist
 end
 
+
 function sparse_newton(
     X::AbstractMatrix{<:Real};
-    T::Type{<:AbstractFloat}=Float64,
-    device::Symbol=:cpu,
-    k::Int=15,
-    min_dist::Real=0.1,
-    spread::Real=1.0,
-    a::Union{Nothing,Real}=nothing,
-    b::Union{Nothing,Real}=nothing,
-    gamma::Union{Nothing,Real}=nothing,
-    lc::Real=1.0,
-    maxiter::Int=35,
-    mu::Real=0.0,
-    amax::Real=10.0,
-    step_cap::Real=Inf,
-    cg_tol::Real=1e-2,
-    cg_maxit::Int=50,
-    warm::Bool=true,
-    gtol::Real=1e-6,
-    eps0::Real=1e-4,
-    mu_rel::Real=1e-2,
-    mu_min::Real=1e-10,
-    mu_max::Real=1e2,
-    d2_floor::Real=1e-12,
-    Kcg::Int=10,
-    pcg_graph::Symbol=:full,
-    seed::Union{Nothing,Int}=nothing,
-    verbose::Bool=true,
-    log_every::Int=10,
-    save_history::Bool=false,
-    fft_nip::Int=3,
+    T::Type{<:AbstractFloat} = Float64,
+    device::Symbol = :cpu,
+
+    init::Symbol = :spectral,
+    init_scale::Real = 1e-4,
+    pca_scale::Real = 1e-2,
+    spectral_scale::Real = 10.0,
+    spectral_noise::Real = 1e-4,
+    Y0::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
+
+    k::Int = 15,
+    min_dist::Real = 0.1,
+    spread::Real = 1.0,
+    a::Union{Nothing,Real} = nothing,
+    b::Union{Nothing,Real} = nothing,
+
+    # User-facing unscaled parameters.
+    # sparse_newton_optimize divides both by n.
+    gamma::Real = 5.0,
+    mu::Real = 0.0,
+
+    lc::Real = 1.0,
+    maxiter::Int = 35,
+    amax::Real = 10.0,
+    step_cap::Real = Inf,
+    cg_tol::Real = 1e-2,
+    cg_maxit::Int = 50,
+    warm::Bool = true,
+    gtol::Real = 1e-6,
+    eps0::Real = 1e-3,
+    mu_rel::Real = 1e-2,
+    mu_min::Real = 1e-10,
+    mu_max::Real = 1e2,
+    d2_floor::Real = 1e-12,
+    Kcg::Int = 10,
+    pcg_graph::Symbol = :full,
+    seed::Union{Nothing,Int} = nothing,
+    verbose::Bool = true,
+    log_every::Int = 10,
+    save_history::Bool = false,
+    fft_nip::Int = 3,
     fft_target_box_width::Real = 0.2,
-    fft_min_num_intervals::Int=50,
-    fftw_threads::Union{Nothing,Int}=1,
-    timeoutput::Bool=true,
-    to::Union{Nothing,TimerOutput}=nothing,
-    show_timer::Bool=true,
-    reset_timer::Bool=false,
-    graph_backend::Symbol=:julia,
-    graph_lib::Union{Nothing,AbstractString}=nothing,
-    graph_nthreads::Integer=0,
+    fft_min_num_intervals::Int = 50,
+    fftw_threads::Union{Nothing,Int} = 1,
+    timeoutput::Bool = true,
+    to::Union{Nothing,TimerOutput} = nothing,
+    show_timer::Bool = true,
+    reset_timer::Bool = false,
+    graph_backend::Symbol = :julia,
+    graph_lib::Union{Nothing,AbstractString} = nothing,
+    graph_nthreads::Integer = 0,
 )
     Xf = Matrix{T}(X)
+    n = size(Xf, 1)
 
-    _to = (ENABLE_TIMING && timeoutput) ? (to === nothing ? TimerOutput() : to) : nothing
+    n > 0 || throw(ArgumentError("X must contain at least one sample."))
+    gamma >= 0 || throw(ArgumentError("gamma must be nonnegative."))
+    mu >= 0 || throw(ArgumentError("mu must be nonnegative."))
+
+    _to = if ENABLE_TIMING && timeoutput
+        to === nothing ? TimerOutput() : to
+    else
+        nothing
+    end
+
     _to !== nothing && reset_timer && reset_timer!(_to)
+
     local E::Edges{T}
+
     @_timeit _to "prep:graph" begin
         E = build_umap_graph(
             Xf;
-            T=T,
-            k=k,
-            lc=lc,
-            graph_backend=graph_backend,
-            graph_lib=graph_lib,
-            graph_nthreads=graph_nthreads,
-            verbose=verbose,
+            T = T,
+            k = k,
+            lc = lc,
+            graph_backend = graph_backend,
+            graph_lib = graph_lib,
+            graph_nthreads = graph_nthreads,
+            verbose = verbose,
         )
     end
+
     return sparse_newton_optimize(
         Xf,
         E;
-        T=T,
-        device=device,
-        min_dist=min_dist,
-        spread=spread,
-        a=a,
-        b=b,
-        gamma=gamma,
-        maxiter=maxiter,
-        mu=mu,
-        amax=amax,
-        step_cap=step_cap,
-        cg_tol=cg_tol,
-        cg_maxit=cg_maxit,
-        warm=warm,
-        gtol=gtol,
-        eps0=eps0,
-        mu_rel=mu_rel,
-        mu_min=mu_min,
-        mu_max=mu_max,
-        d2_floor=d2_floor,
-        Kcg=Kcg,
-        pcg_graph=pcg_graph,
-        seed=seed,
-        verbose=verbose,
-        log_every=log_every,
-        save_history=save_history,
-        fft_nip=fft_nip,
-        fft_target_box_width=fft_target_box_width,
-        fft_min_num_intervals=fft_min_num_intervals,
-        fftw_threads=fftw_threads,
-        timeoutput=timeoutput,
-        to=_to,
-        show_timer=show_timer,
-        reset_timer=false,
+        T = T,
+        device = device,
+
+        init = init,
+        init_scale = init_scale,
+        pca_scale = pca_scale,
+        spectral_scale = spectral_scale,
+        spectral_noise = spectral_noise,
+        Y0 = Y0,
+
+        min_dist = min_dist,
+        spread = spread,
+        a = a,
+        b = b,
+        gamma = gamma,
+        mu = mu,
+        maxiter = maxiter,
+        amax = amax,
+        step_cap = step_cap,
+        cg_tol = cg_tol,
+        cg_maxit = cg_maxit,
+        warm = warm,
+        gtol = gtol,
+        eps0 = eps0,
+        mu_rel = mu_rel,
+        mu_min = mu_min,
+        mu_max = mu_max,
+        d2_floor = d2_floor,
+        Kcg = Kcg,
+        pcg_graph = pcg_graph,
+        seed = seed,
+        verbose = verbose,
+        log_every = log_every,
+        save_history = save_history,
+        fft_nip = fft_nip,
+        fft_target_box_width = fft_target_box_width,
+        fft_min_num_intervals = fft_min_num_intervals,
+        fftw_threads = fftw_threads,
+        timeoutput = timeoutput,
+        to = _to,
+        show_timer = show_timer,
+        reset_timer = false,
     )
 end
 

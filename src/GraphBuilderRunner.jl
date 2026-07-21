@@ -155,7 +155,7 @@ function build_tsne_graph_hnsw_exe(
     perplexity::Real      = 30.0,
     K::Integer            = 0,
     sigma::Real           = 1.0,
-    knn_algo::Integer     = 0,   # 0 = HNSW, consistent with your C++
+    knn_algo::Integer     = 1,   # 0 = HNSW, consistent with your C++
     n_trees::Integer      = 0,
     search_k::Integer     = 0,
     nthreads::Integer     = 1,

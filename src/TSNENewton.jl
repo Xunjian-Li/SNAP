@@ -281,13 +281,44 @@ function tsne_graph(
     graph_backend::Symbol = :julia,
     graph_lib::Union{Nothing,AbstractString} = nothing,
     graph_nthreads::Integer = 0,
+    knn_algo::Integer = 3,
 ) where {T<:AbstractFloat}
+    graph_backend, knn_algo = _normalize_tsne_graph_backend(graph_backend, knn_algo)
+
     if graph_backend === :julia
-        return _tsne_graph_julia(X, k, perplexity)
+        return _tsne_graph_julia(
+            X,
+            k,
+            perplexity,
+        )
     elseif graph_backend === :exe_hnsw
-        return _tsne_graph_exe(X, k, perplexity; nthreads = graph_nthreads, lib = graph_lib)
+        return _tsne_graph_exe(
+            X,
+            k,
+            perplexity;
+            knn_algo = knn_algo,
+            nthreads = graph_nthreads,
+            lib = graph_lib,
+        )
     else
         error("unsupported graph_backend: $graph_backend")
+    end
+end
+
+function _normalize_tsne_graph_backend(
+    graph_backend::Symbol,
+    knn_algo::Integer,
+)
+    if graph_backend === :annoy
+        return :exe_hnsw, 1
+    elseif graph_backend === :hnsw
+        return :exe_hnsw, 2
+    elseif graph_backend === :vp
+        return :exe_hnsw, 3
+    elseif graph_backend === :cpp || graph_backend === :exe
+        return :exe_hnsw, knn_algo
+    else
+        return graph_backend, knn_algo
     end
 end
 
@@ -388,15 +419,26 @@ function _tsne_graph_exe(
     k::Int,
     perplexity::Real;
     nthreads::Integer = 0,
+    knn_algo::Integer = 3,
     lib::Union{Nothing,AbstractString} = nothing,
 ) where {T<:AbstractFloat}
     n = size(X, 1)
 
-    kw = (perplexity = perplexity, K = k, nthreads = nthreads)
+    kw = (
+        perplexity = perplexity,
+        K = k,
+        knn_algo = knn_algo,
+        nthreads = nthreads,
+    )
+
     if lib !== nothing
         kw = (; kw..., lib = lib)
     end
-    g = GraphBuilderRunner.build_tsne_graph_hnsw_exe(X; kw...)
+
+    g = GraphBuilderRunner.build_tsne_graph_hnsw_exe(
+        X;
+        kw...,
+    )
 
     row_ptr = g.row_ptr
     col_ind = g.col_ind
@@ -408,11 +450,12 @@ function _tsne_graph_exe(
 
     sizehint!(src, length(col_ind) >>> 1)
     sizehint!(dst, length(col_ind) >>> 1)
-    sizehint!(wt,  length(values)  >>> 1)
+    sizehint!(wt, length(values) >>> 1)
 
     @inbounds for i in 1:n
         for p in row_ptr[i]:(row_ptr[i + 1] - 1)
             j = col_ind[p]
+
             if i < j
                 push!(src, i)
                 push!(dst, j)
@@ -1629,40 +1672,134 @@ function build_tsne_graph(
     graph_backend::Symbol = :julia,
     graph_lib::Union{Nothing,AbstractString} = nothing,
     graph_nthreads::Integer = 0,
+    knn_algo::Integer = 3,
     verbose::Bool = true,
 )
-    k_use = isnothing(k) ? Int(floor(3 * perplexity)) : k
+    k_use = isnothing(k) ?
+            Int(floor(3 * perplexity)) :
+            k
+    graph_backend_use, knn_algo_use = _normalize_tsne_graph_backend(
+        graph_backend,
+        knn_algo,
+    )
 
     verbose && @printf(
-        "Building t-SNE graph: n=%d d=%d k=%d T=%s backend=%s perplexity=%.1f\n",
-        size(Xf, 1), size(Xf, 2), k_use, string(T), String(graph_backend), Float64(perplexity),
+        "Building t-SNE graph: n=%d d=%d k=%d T=%s backend=%s knn_algo=%d perplexity=%.1f\n",
+        size(Xf, 1),
+        size(Xf, 2),
+        k_use,
+        string(T),
+        String(graph_backend_use),
+        knn_algo_use,
+        Float64(perplexity),
     )
 
     src, dst, wt = tsne_graph(
-        Xf,
+        Matrix{T}(Xf),
         k_use;
-        perplexity = Float64(perplexity),
-        graph_backend = graph_backend,
+        perplexity = perplexity,
+        graph_backend = graph_backend_use,
         graph_lib = graph_lib,
         graph_nthreads = graph_nthreads,
+        knn_algo = knn_algo_use,
     )
 
-    E = Edges(size(Xf, 1), src, dst, wt)
+    E = Edges(
+        size(Xf, 1),
+        src,
+        dst,
+        wt,
+    )
 
-    verbose && @printf("t-SNE graph built: edges=%d\n", length(E.src))
+    verbose && @printf(
+        "t-SNE graph built: edges=%d\n",
+        length(E.src),
+    )
 
     return E
 end
+
+function initialize_embedding(
+    Xf::Matrix{T};
+    init::Symbol = :random,
+    init_scale::Real = 1e-4,
+    Y0::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
+) where {T<:AbstractFloat}
+
+    n = size(Xf, 1)
+    scalef = T(init_scale)
+
+    scalef > zero(T) || throw(
+        ArgumentError("init_scale must be positive.")
+    )
+
+    local Y::Matrix{T}
+
+    if init === :pca
+        size(Xf, 2) >= 2 || throw(
+            ArgumentError(
+                "PCA initialization requires at least two input dimensions."
+            )
+        )
+
+        Y = Matrix{T}(pca(Xf, 2))
+        center!(Y)
+
+    elseif init === :random
+        Y = scalef .* randn(T, n, 2)
+        center!(Y)
+
+    elseif init === :provided
+        Y0 === nothing && throw(
+            ArgumentError(
+                "Y0 must be supplied when init=:provided."
+            )
+        )
+
+        size(Y0) == (n, 2) || throw(
+            ArgumentError(
+                "Y0 must have size ($n, 2); received $(size(Y0))."
+            )
+        )
+
+        Y = Matrix{T}(Y0)
+        all(isfinite, Y) || throw(
+            ArgumentError("Y0 contains NaN or Inf.")
+        )
+
+        center!(Y)
+
+    else
+        throw(
+            ArgumentError(
+                "Unsupported init=$(repr(init)). " *
+                "Use :pca, :random, or :provided."
+            )
+        )
+    end
+
+    return Y
+end
+
 
 function sparse_newton_tsne_optimize(
     Xf_in::AbstractMatrix{<:Real},
     E_attr_in::Edges;
     T::Type{<:AbstractFloat}          = Float64,
     device::Symbol                    = :cpu,
+
+    init::Symbol                      = :pca,
+    init_scale::Real                  = 1e-4,
+    Y0::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
+                
     maxiter::Int                      = 50,
     stop_lying_iter::Int              = 3,
     early_exag::Real                  = 12.0,
-    mu::Real                          = 0.0,
+
+    # User supplies the unscaled value.
+    # Internally, the optimizer uses mu / n.
+    mu::Real                          = 1e-3,
+
     amax::Real                        = 10.0,
     cg_tol::Real                      = 1e-2,
     cg_maxit::Int                     = 30,
@@ -1685,6 +1822,56 @@ function sparse_newton_tsne_optimize(
     Xf = Matrix{T}(Xf_in)
     n, d = size(Xf)
 
+    n > 0 || throw(
+        ArgumentError("Xf_in must contain at least one sample.")
+    )
+
+    mu >= 0 || throw(
+        ArgumentError("mu must be nonnegative.")
+    )
+
+    maxiter >= 0 || throw(
+        ArgumentError("maxiter must be nonnegative.")
+    )
+
+    Kcg > 0 || throw(
+        ArgumentError("Kcg must be positive.")
+    )
+
+    cg_maxit > 0 || throw(
+        ArgumentError("cg_maxit must be positive.")
+    )
+
+    cg_tol > 0 || throw(
+        ArgumentError("cg_tol must be positive.")
+    )
+
+    log_every > 0 || throw(
+        ArgumentError("log_every must be positive.")
+    )
+
+    early_exag > 0 || throw(
+        ArgumentError("early_exag must be positive.")
+    )
+
+    repulsive_method in (:fft, :exact) || throw(
+        ArgumentError(
+            "repulsive_method must be either :fft or :exact; " *
+            "received $(repr(repulsive_method))."
+        )
+    )
+
+    init in (:pca, :random, :provided) || throw(
+        ArgumentError(
+            "init must be :pca, :random, or :provided; " *
+            "received $(repr(init))."
+        )
+    )
+
+    init_scale > 0 || throw(
+        ArgumentError("init_scale must be positive.")
+    )
+    
     E_attr = Edges(
         E_attr_in.n,
         copy(E_attr_in.src),
@@ -1692,17 +1879,49 @@ function sparse_newton_tsne_optimize(
         Vector{T}(E_attr_in.wt),
     )
 
-    E_attr.n == n || error("Graph size E_attr.n=$(E_attr.n) does not match size(Xf,1)=$n.")
+    E_attr.n == n || throw(
+        ArgumentError(
+            "Graph size E_attr.n=$(E_attr.n) does not match " *
+            "size(Xf, 1)=$n."
+        )
+    )
 
-    _to  = timeoutput ? (to === nothing ? TimerOutput() : to) : nothing
-    _to !== nothing && reset_timer && reset_timer!(_to)
+    _to = if timeoutput
+        to === nothing ? TimerOutput() : to
+    else
+        nothing
+    end
+
+    if _to !== nothing && reset_timer
+        reset_timer!(_to)
+    end
+
     seed !== nothing && Random.seed!(seed)
 
-    nth_fft = fftw_threads === nothing ? Threads.nthreads() : fftw_threads
-    FFTW.set_num_threads(max(1, nth_fft))
-    verbose && @printf("FFTW threads = %d, Julia threads = %d\n", max(1, nth_fft), Threads.nthreads())
+    nth_fft = fftw_threads === nothing ?
+              Threads.nthreads() :
+              Int(fftw_threads)
 
-    mu_init = mu > 0 ? T(mu) : T(1e-3) / T(n)
+    nth_fft = max(1, nth_fft)
+
+    FFTW.set_num_threads(nth_fft)
+
+    verbose && @printf(
+        "FFTW threads = %d, Julia threads = %d\n",
+        nth_fft,
+        Threads.nthreads(),
+    )
+
+    # ------------------------------------------------------------
+    # Parameter scaling
+    #
+    # User input:
+    #   mu = 1e-3
+    #
+    # Internal value:
+    #   mu_internal = 1e-3 / n
+    # ------------------------------------------------------------
+    mu_init = T(mu) / T(n)
     mu_c    = mu_init
 
     amaxf    = T(amax)
@@ -1718,75 +1937,140 @@ function sparse_newton_tsne_optimize(
     local w_cg::Vector{T}
 
     @_timeit _to "prep:cg_graph" begin
-        ei_cg, ej_cg, w_cg = build_cg_edges_topk(E_attr, Kcg)
+        ei_cg, ej_cg, w_cg = build_cg_edges_topk(
+            E_attr,
+            Kcg,
+        )
     end
 
-    E_cg = Edges(n, ei_cg, ej_cg, w_cg)
-    Gcg  = build_tsne_diag_pcg(E_cg)
+    E_cg = Edges(
+        n,
+        ei_cg,
+        ej_cg,
+        w_cg,
+    )
+
+    Gcg = build_tsne_diag_pcg(E_cg)
+
     assemble_ws = AssembleWS(T, n)
 
+    # ------------------------------------------------------------
+    # Early exaggeration
+    # ------------------------------------------------------------
     exag_factor = T(early_exag)
 
     @inbounds for k in eachindex(E_attr.wt)
         E_attr.wt[k] *= exag_factor
     end
-    @inbounds for pp in eachindex(RG_attr.wt_adj)
-        RG_attr.wt_adj[pp] *= exag_factor
+
+    @inbounds for k in eachindex(RG_attr.wt_adj)
+        RG_attr.wt_adj[k] *= exag_factor
     end
-    @inbounds for pp in eachindex(E_cg.wt)
-        E_cg.wt[pp] *= exag_factor
+
+    @inbounds for k in eachindex(E_cg.wt)
+        E_cg.wt[k] *= exag_factor
     end
 
     p_unexaggerated = false
 
+    # ------------------------------------------------------------
+    # Initialization
+    # ------------------------------------------------------------
     local Y::Matrix{T}
+    
     @_timeit _to "prep:init" begin
-        Y = pca(Xf, 2)
-        center!(Y)
+        Y = initialize_embedding(
+            Xf;
+            init = init,
+            init_scale = init_scale,
+            Y0 = Y0,
+        )
     end
 
+    # ------------------------------------------------------------
+    # Repulsive-force backend
+    # ------------------------------------------------------------
     fft_backend = nothing
+
     if repulsive_method === :fft
         fft_backend = TsneFFTBackend(
-            T, n;
+            T,
+            n;
             nip = fft_nip,
             intervals_per_integer = fft_intervals_per_integer,
             min_num_intervals = fft_min_num_intervals,
             nthreads = Threads.nthreads(),
         )
     end
+    
+    verbose && @printf(
+        "Optimization: n=%d d=%d T=%s device=%s init=%s init_scale=%.1e mu_input=%.1e mu_internal=%.1e early_exag=%.1f stop_lying=%d repulsive=%s\n",
+        n,
+        d,
+        string(T),
+        String(device),
+        String(init),
+        Float64(init_scale),
+        Float64(mu),
+        Float64(mu_c),
+        Float64(early_exag),
+        stop_lying_iter,
+        String(repulsive_method),
+    )
 
     verbose && @printf(
-        "Optimization: n=%d d=%d T=%s device=%s mu=%.1e early_exag=%.1f stop_lying=%d repulsive=%s\n",
-        n, d, string(T), String(device),
-        Float64(mu_c), Float64(early_exag), stop_lying_iter, String(repulsive_method),
+        "edges(attr)=%d  edges(CG)=%d\n",
+        length(E_attr.src),
+        length(E_cg.src),
     )
-    verbose && @printf("edges(attr)=%d  edges(CG)=%d\n", length(E_attr.src), length(E_cg.src))
 
-    nd     = 2n
+    # ------------------------------------------------------------
+    # Work arrays
+    # ------------------------------------------------------------
+    nd = 2n
+
     grad   = zeros(T, n, 2)
     Gnum   = zeros(T, n, 2)
     Gtmp   = zeros(T, n, 2)
     Ytmp   = zeros(T, n, 2)
+
     gvec   = zeros(T, nd)
     bvec   = zeros(T, nd)
     delta  = zeros(T, nd)
+
     pcg_r  = zeros(T, nd)
     pcg_z  = zeros(T, nd)
     pcg_p  = zeros(T, nd)
     pcg_Ap = zeros(T, nd)
-    hist    = Matrix{T}[]
 
-    local al   = zero(T)
-    local info = (q_att=zero(T), q_mu=zero(T), q_repFD=zero(T))
-    local Z    = one(T)
+    hist = Matrix{T}[]
+
+    local al = zero(T)
+
+    local info = (
+        q_att   = zero(T),
+        q_mu    = zero(T),
+        q_repFD = zero(T),
+    )
+
+    local Z = one(T)
     local pcg_it::Int = 0
 
+    # ------------------------------------------------------------
+    # Optimization
+    # ------------------------------------------------------------
     @_timeit _to "Optimization" begin
         for it in 1:maxiter
-            mu_c /= T(0.95)
+            # Gradually increase the regularization coefficient.
+            if it<=30
+                mu_c /= T(0.95)
+            end
 
-            if !p_unexaggerated && stop_lying_iter >= 0 && it > stop_lying_iter
+            # Turn off early exaggeration after stop_lying_iter.
+            if !p_unexaggerated &&
+               stop_lying_iter >= 0 &&
+               it > stop_lying_iter
+
                 @_timeit _to "iter:unexag" begin
                     p_unexaggerated = true
                     inv_exag = inv(exag_factor)
@@ -1794,51 +2078,112 @@ function sparse_newton_tsne_optimize(
                     @inbounds for k in eachindex(E_attr.wt)
                         E_attr.wt[k] *= inv_exag
                     end
-                    @inbounds for pp in eachindex(RG_attr.wt_adj)
-                        RG_attr.wt_adj[pp] *= inv_exag
+
+                    @inbounds for k in eachindex(RG_attr.wt_adj)
+                        RG_attr.wt_adj[k] *= inv_exag
                     end
-                    @inbounds for pp in eachindex(E_cg.wt)
-                        E_cg.wt[pp] *= inv_exag
+
+                    @inbounds for k in eachindex(E_cg.wt)
+                        E_cg.wt[k] *= inv_exag
                     end
                 end
+
+                verbose && @printf(
+                    "    early exaggeration off at it=%d\n",
+                    it,
+                )
             end
 
+            # ----------------------------------------------------
+            # Repulsive gradient
+            # ----------------------------------------------------
             @_timeit _to "iter:rep" begin
                 if repulsive_method === :exact
-                    _, Z = tsne_repulsive_exact!(Gnum, Y)
+                    _, Z = tsne_repulsive_exact!(
+                        Gnum,
+                        Y,
+                    )
                 else
-                    _, Z = repulsive_full!(fft_backend, Y, Gnum)
+                    _, Z = repulsive_full!(
+                        fft_backend,
+                        Y,
+                        Gnum,
+                    )
                 end
             end
 
+            # ----------------------------------------------------
+            # Attractive gradient
+            # ----------------------------------------------------
             @_timeit _to "iter:att" begin
-                tsne_attractive_grad_rowwise!(grad, RG_attr, Y)
+                tsne_attractive_grad_rowwise!(
+                    grad,
+                    RG_attr,
+                    Y,
+                )
             end
 
+            # ----------------------------------------------------
+            # Complete gradient
+            # ----------------------------------------------------
             @_timeit _to "iter:grad" begin
                 invZ4 = T(4) * inv(max(Z, T(1e-300)))
+
                 @inbounds for i in 1:n
                     grad[i, 1] -= invZ4 * Gnum[i, 1]
                     grad[i, 2] -= invZ4 * Gnum[i, 2]
                 end
             end
 
+            # ----------------------------------------------------
+            # Hessian approximation and preconditioner
+            # ----------------------------------------------------
             @_timeit _to "iter:hess" begin
-                update_tsne_alpha_prec_parallel!(E_cg, Y, mu_c, assemble_ws)
-                fill_alpha_dir!(Gcg, E_cg)
+                update_tsne_alpha_prec_parallel!(
+                    E_cg,
+                    Y,
+                    mu_c,
+                    assemble_ws,
+                )
+
+                fill_alpha_dir!(
+                    Gcg,
+                    E_cg,
+                )
             end
 
+            # ----------------------------------------------------
+            # Right-hand side
+            # ----------------------------------------------------
             @_timeit _to "iter:rhs" begin
-                mat2vec!(gvec, grad)
+                mat2vec!(
+                    gvec,
+                    grad,
+                )
+
                 remove_mean!(gvec)
-                neg_copy_vec!(bvec, gvec)
+
+                neg_copy_vec!(
+                    bvec,
+                    gvec,
+                )
+
                 remove_mean!(bvec)
             end
 
+            # ----------------------------------------------------
+            # PCG solve
+            # ----------------------------------------------------
             @_timeit _to "iter:pcg" begin
-                it == 1 && fill!(delta, zero(T))
+                if it == 1
+                    fill!(delta, zero(T))
+                end
+
                 delta, pcg_it = tsne_pcg_diag_solve!(
-                    delta, Gcg, E_cg, bvec;
+                    delta,
+                    Gcg,
+                    E_cg,
+                    bvec;
                     r = pcg_r,
                     z = pcg_z,
                     p = pcg_p,
@@ -1849,46 +2194,110 @@ function sparse_newton_tsne_optimize(
                 )
             end
 
+            # ----------------------------------------------------
+            # Line search
+            # ----------------------------------------------------
             @_timeit _to "iter:step" begin
                 al, info = tsne_linesearch!(
-                    gvec, delta, Y, Gnum, Z, mu_c, RG_attr,
-                    repulsive_method, Ytmp, Gtmp, fft_backend;
-                    amax = amaxf, eps_fd = eps_fd, frac_box = frac_box,
+                    gvec,
+                    delta,
+                    Y,
+                    Gnum,
+                    Z,
+                    mu_c,
+                    RG_attr,
+                    repulsive_method,
+                    Ytmp,
+                    Gtmp,
+                    fft_backend;
+                    amax = amaxf,
+                    eps_fd = eps_fd,
+                    frac_box = frac_box,
                 )
             end
 
+            # ----------------------------------------------------
+            # Update embedding
+            # ----------------------------------------------------
             @_timeit _to "iter:update" begin
-                step!(Y, al, delta)
+                step!(
+                    Y,
+                    al,
+                    delta,
+                )
+
                 center!(Y)
             end
 
+            all(isfinite, Y) || throw(
+                ErrorException(
+                    "NaN or Inf detected in the embedding at iteration $it."
+                )
+            )
+
             ginf = maximum(abs, grad)
 
-            if verbose && (it % log_every == 0 || it == maxiter || it == 1)
+            # ----------------------------------------------------
+            # Monitoring
+            # ----------------------------------------------------
+            if verbose &&
+               (it % log_every == 0 || it == maxiter || it == 1)
+
                 @_timeit _to "iter:monitor" begin
                     push!(hist, copy(Y))
+
                     if repulsive_method === :fft
                         @printf(
                             "it=%4d |g|=%.2e  pcg=%d  α=%.2e  q_att=%.1e  q_mu=%.1e  q_repFD=%.1e  mu=%.1e  M=%d\n",
-                            it, ginf, pcg_it, al, info.q_att, info.q_mu, info.q_repFD, mu_c,
+                            it,
+                            Float64(ginf),
+                            pcg_it,
+                            Float64(al),
+                            Float64(info.q_att),
+                            Float64(info.q_mu),
+                            Float64(info.q_repFD),
+                            Float64(mu_c),
                             fft_backend.n_boxes_per_dim,
                         )
                     else
                         @printf(
                             "it=%4d |g|=%.2e  pcg=%d  α=%.2e  Z=%.2e  q_att=%.1e  q_mu=%.1e  q_repFD=%.1e  mu=%.1e\n",
-                            it, ginf, pcg_it, al, Z, info.q_att, info.q_mu, info.q_repFD, mu_c,
+                            it,
+                            Float64(ginf),
+                            pcg_it,
+                            Float64(al),
+                            Float64(Z),
+                            Float64(info.q_att),
+                            Float64(info.q_mu),
+                            Float64(info.q_repFD),
+                            Float64(mu_c),
                         )
                     end
                 end
             end
 
-            ginf < gtolf && break
+            if ginf < gtolf
+                verbose && @printf(
+                    "Converged at iteration %d: |g|=%.2e < gtol=%.2e\n",
+                    it,
+                    Float64(ginf),
+                    Float64(gtolf),
+                )
+
+                break
+            end
         end
     end
 
-    _to !== nothing && verbose && show(_to)
+    if _to !== nothing && verbose && show_timer
+        show(_to)
+    end
 
-    Yout = _to_output_device(Y, device)
+    Yout = _to_output_device(
+        Y,
+        device,
+    )
+
     return Yout, hist
 end
 
@@ -1896,12 +2305,27 @@ function sparse_newton_tsne(
     X::AbstractMatrix{<:Real};
     T::Type{<:AbstractFloat}          = Float64,
     device::Symbol                    = :cpu,
+
+    init::Symbol                      = :random,
+    init_scale::Real                  = 1e-4,
+    Y0::Union{Nothing,AbstractMatrix{<:Real}} = nothing,
+
     k::Union{Nothing,Int}             = nothing,
+        
+# function sparse_newton_tsne(
+#     X::AbstractMatrix{<:Real};
+#     T::Type{<:AbstractFloat}          = Float64,
+#     device::Symbol                    = :cpu,
+#     k::Union{Nothing,Int}             = nothing,
     perplexity::Real                  = 30.0,
     maxiter::Int                      = 50,
     stop_lying_iter::Int              = 3,
     early_exag::Real                  = 12.0,
-    mu::Real                          = 0.0,
+
+    # User supplies the unscaled value.
+    # sparse_newton_tsne_optimize internally uses mu / n.
+    mu::Real                          = 1e-3,
+
     amax::Real                        = 10.0,
     cg_tol::Real                      = 1e-2,
     cg_maxit::Int                     = 30,
@@ -1919,19 +2343,75 @@ function sparse_newton_tsne(
     graph_backend::Symbol             = :julia,
     graph_lib::Union{Nothing,AbstractString} = nothing,
     graph_nthreads::Integer           = 0,
+    knn_algo::Integer                 = 1,
     timeoutput::Bool                  = true,
     to::Union{Nothing,TimerOutput}    = nothing,
     show_timer::Bool                  = true,
     reset_timer::Bool                 = false,
 )
-    _to = timeoutput ? (to === nothing ? TimerOutput() : to) : nothing
-    _to !== nothing && reset_timer && reset_timer!(_to)
-
     Xf = Matrix{T}(X)
-    
+    n = size(Xf, 1)
+
+    n > 0 || throw(
+        ArgumentError("X must contain at least one sample.")
+    )
+
+    mu >= 0 || throw(
+        ArgumentError("mu must be nonnegative.")
+    )
+
+    perplexity > 0 || throw(
+        ArgumentError("perplexity must be positive.")
+    )
+
+    maxiter >= 0 || throw(
+        ArgumentError("maxiter must be nonnegative.")
+    )
+
+    Kcg > 0 || throw(
+        ArgumentError("Kcg must be positive.")
+    )
+
+    cg_maxit > 0 || throw(
+        ArgumentError("cg_maxit must be positive.")
+    )
+
+    log_every > 0 || throw(
+        ArgumentError("log_every must be positive.")
+    )
+
+    _to = if timeoutput
+        to === nothing ? TimerOutput() : to
+    else
+        nothing
+    end
+
+    if _to !== nothing && reset_timer
+        reset_timer!(_to)
+    end
+
+    # ------------------------------------------------------------
+    # Normalize input data
+    # ------------------------------------------------------------
     s = std(Xf)
+
+    isfinite(s) || throw(
+        ArgumentError(
+            "The standard deviation of X is not finite."
+        )
+    )
+
+    iszero(s) && throw(
+        ArgumentError(
+            "X has zero standard deviation and cannot be normalized."
+        )
+    )
+
     Xf ./= s
-    
+
+    # ------------------------------------------------------------
+    # Build t-SNE graph
+    # ------------------------------------------------------------
     local E_attr::Edges{T}
 
     @_timeit _to "prep:graph" begin
@@ -1947,11 +2427,17 @@ function sparse_newton_tsne(
         )
     end
 
+    # Pass the unscaled mu value. The optimizer divides by n once.
     return sparse_newton_tsne_optimize(
         Xf,
         E_attr;
         T = T,
         device = device,
+
+        init = init,
+        init_scale = init_scale,
+        Y0 = Y0,
+
         maxiter = maxiter,
         stop_lying_iter = stop_lying_iter,
         early_exag = early_exag,
@@ -1977,5 +2463,6 @@ function sparse_newton_tsne(
     )
 end
 
-end # module
 
+
+end # module

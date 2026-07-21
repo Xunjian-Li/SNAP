@@ -11,3 +11,30 @@
 
 # Usually not tracked for a Julia package
 Manifest.toml
+
+# macOS
+.DS_Store
+
+# Julia
+*.ji
+Manifest.toml
+
+# Generated binaries
+deps/bin/
+*.o
+*.so
+*.dylib
+
+# Temporary input/output files
+data_*.dat
+result_*.dat
+
+# Large embedding outputs
+*.jld2
+
+# Figures and experiment outputs
+Figure*.png
+Figure*.pdf
+
+# Accidental temporary directory
+~/

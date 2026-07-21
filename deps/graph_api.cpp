@@ -666,7 +666,10 @@
 #include <vector>
 
 #include <ips4o/ips4o.hpp>
+#include "annoylib.h"
+#include "kissrandom.h"
 #include "parallel_for.h"
+#include "vptree.h"
 #include "hnswlib/hnswlib/hnswlib.h"
 #include "julia_thread_compat.h"   // ← NEW
 
@@ -763,6 +766,111 @@ static void symmetrizeMatrix_fast(unsigned int** _row_P, unsigned int** _col_P, 
     for (int k=0;k<E;++k) { unsigned int pa=cur[ei[k]]++; col2[pa]=ej[k]; val2[pa]=ew[k]; unsigned int pb=cur[ej[k]]++; col2[pb]=ei[k]; val2[pb]=ew[k]; }
     std::free(*_row_P); std::free(*_col_P); std::free(*_val_P);
     *_row_P=row2; *_col_P=col2; *_val_P=val2;
+}
+
+static int computeGaussianPerplexity_Annoy(
+    double* X, int N, int D, unsigned int** _row_P, unsigned int** _col_P, double** _val_P,
+    double perplexity, int K, double sigma, int n_trees, int search_k, unsigned int nthreads, int rand_seed
+) {
+    if (nthreads == 0) nthreads = std::thread::hardware_concurrency();
+    if (n_trees <= 0) n_trees = 50;
+    if (search_k <= 0) search_k = std::max(1, (int)std::llround(3.0 * perplexity * n_trees));
+
+    std::printf("Using ANNOY for knn search, with parameters: n_trees %d and search_k %d\n", n_trees, search_k);
+
+    *_row_P=(unsigned int*)std::malloc((size_t)(N+1)*sizeof(unsigned int));
+    *_col_P=(unsigned int*)std::calloc((size_t)N*K, sizeof(unsigned int));
+    *_val_P=(double*)std::calloc((size_t)N*K, sizeof(double));
+    if (!*_row_P||!*_col_P||!*_val_P) return -1;
+
+    unsigned int* row_P=*_row_P; unsigned int* col_P=*_col_P; double* val_P=*_val_P;
+    row_P[0]=0; for (int n=0;n<N;++n) row_P[n+1]=row_P[n]+(unsigned int)K;
+
+    AnnoyIndex<int, double, Euclidean, Kiss32Random> tree(D);
+    if (rand_seed > 0) tree.set_seed(rand_seed);
+
+    std::vector<double> item_buf((size_t)N*D);
+    for (int i=0;i<N;++i) {
+        double* dst = item_buf.data() + (size_t)i*D;
+        std::memcpy(dst, X + (size_t)i*D, (size_t)D*sizeof(double));
+        tree.add_item(i, dst);
+    }
+    tree.build(n_trees);
+
+    std::atomic<bool> any_error{false};
+    { ScopedSignalBlocker blocker;
+      PARALLEL_FOR(nthreads, N, {
+        JULIA_THREAD_INIT();
+        if (!any_error.load(std::memory_order_relaxed)) {
+            std::vector<int> closest;
+            std::vector<double> closest_dist;
+            std::vector<double> cur_P((size_t)K);
+            closest.reserve((size_t)K + 2);
+            closest_dist.reserve((size_t)K + 2);
+
+            tree.get_nns_by_item(loop_i, K + 1, search_k, &closest, &closest_dist);
+            if ((int)closest.size() < K + 1) {
+                any_error.store(true, std::memory_order_relaxed);
+            } else {
+                distances2similarities(closest_dist.data() + 1, cur_P.data(), K, perplexity, sigma, false);
+                const unsigned int base=row_P[loop_i];
+                for (int m=0;m<K;++m) {
+                    col_P[base+m]=(unsigned int)closest[(size_t)m+1];
+                    val_P[base+m]=cur_P[(size_t)m];
+                }
+            }
+        }
+      });
+    }
+
+    return any_error.load(std::memory_order_relaxed) ? -2 : 0;
+}
+
+static int computeGaussianPerplexity_VPTree(
+    double* X, int N, int D, unsigned int** _row_P, unsigned int** _col_P, double** _val_P,
+    double perplexity, int K, double sigma, unsigned int nthreads
+) {
+    if (nthreads == 0) nthreads = std::thread::hardware_concurrency();
+    std::printf("Using VP trees for nearest neighbor search\n");
+
+    *_row_P=(unsigned int*)std::malloc((size_t)(N+1)*sizeof(unsigned int));
+    *_col_P=(unsigned int*)std::calloc((size_t)N*K, sizeof(unsigned int));
+    *_val_P=(double*)std::calloc((size_t)N*K, sizeof(double));
+    if (!*_row_P||!*_col_P||!*_val_P) return -1;
+
+    unsigned int* row_P=*_row_P; unsigned int* col_P=*_col_P; double* val_P=*_val_P;
+    row_P[0]=0; for (int n=0;n<N;++n) row_P[n+1]=row_P[n]+(unsigned int)K;
+
+    std::vector<DataPoint> obj_X((size_t)N, DataPoint(D, -1, X));
+    for (int n=0;n<N;++n) obj_X[(size_t)n]=DataPoint(D, n, X + (size_t)n*D);
+
+    VpTree<DataPoint, euclidean_distance> tree;
+    tree.create(obj_X);
+
+    std::atomic<bool> any_error{false};
+    { ScopedSignalBlocker blocker;
+      PARALLEL_FOR(nthreads, N, {
+        JULIA_THREAD_INIT();
+        if (!any_error.load(std::memory_order_relaxed)) {
+            std::vector<DataPoint> indices;
+            std::vector<double> distances;
+            std::vector<double> cur_P((size_t)K);
+            tree.search(obj_X[(size_t)loop_i], K + 1, &indices, &distances);
+            if ((int)indices.size() < K + 1 || (int)distances.size() < K + 1) {
+                any_error.store(true, std::memory_order_relaxed);
+            } else {
+                distances2similarities(distances.data() + 1, cur_P.data(), K, perplexity, sigma, false);
+                const unsigned int base=row_P[loop_i];
+                for (int m=0;m<K;++m) {
+                    col_P[base+m]=(unsigned int)indices[(size_t)m+1].index();
+                    val_P[base+m]=cur_P[(size_t)m];
+                }
+            }
+        }
+      });
+    }
+
+    return any_error.load(std::memory_order_relaxed) ? -2 : 0;
 }
 
 static int computeGaussianPerplexity_HNSW(
@@ -909,8 +1017,23 @@ extern "C" int build_tsne_graph(const double* X, int N, int D, const TSNEGraphPa
     if (!X||!params||!out||N<=0||D<=0) return -1;
     std::memset(out, 0, sizeof(*out));
     unsigned int *row_P=nullptr, *col_P=nullptr; double *val_P=nullptr;
-    int rc=computeGaussianPerplexity_HNSW(const_cast<double*>(X),N,D,&row_P,&col_P,&val_P,
-        params->perplexity,params->K,params->sigma,params->nthreads,params->rand_seed);
+
+    const int knn_algo = params->knn_algo;
+    int rc = 0;
+    if (knn_algo == 1) {
+        rc=computeGaussianPerplexity_Annoy(const_cast<double*>(X),N,D,&row_P,&col_P,&val_P,
+            params->perplexity,params->K,params->sigma,params->n_trees,params->search_k,params->nthreads,params->rand_seed);
+    } else if (knn_algo == 0 || knn_algo == 2) {
+        rc=computeGaussianPerplexity_HNSW(const_cast<double*>(X),N,D,&row_P,&col_P,&val_P,
+            params->perplexity,params->K,params->sigma,params->nthreads,params->rand_seed);
+    } else if (knn_algo == 3) {
+        rc=computeGaussianPerplexity_VPTree(const_cast<double*>(X),N,D,&row_P,&col_P,&val_P,
+            params->perplexity,params->K,params->sigma,params->nthreads);
+    } else {
+        std::fprintf(stderr, "Invalid knn_algo param: %d\n", knn_algo);
+        return -10;
+    }
+
     if (rc!=0) return rc;
     symmetrizeMatrix_fast(&row_P,&col_P,&val_P,N);
     double sum_P=0.0; for (int i=0;i<(int)row_P[N];++i) sum_P+=val_P[i];
