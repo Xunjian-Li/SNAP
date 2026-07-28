@@ -121,13 +121,15 @@ function remove_mean!(v::AbstractVector{T}) where {T<:AbstractFloat}
     return v
 end
 
-function fit_ab(::Type{T}=Float64, spread::Real=1.0, min_dist::Real=0.1) where {T<:AbstractFloat}
+function fit_ab(::Type{T}=Float32, spread::Real=1.0, min_dist::Real=0.1) where {T<:AbstractFloat}
     xv = collect(T.(range(zero(T), stop=T(spread * 3), length=300)))
     yv = similar(xv)
     @inbounds for i in eachindex(xv)
         x = xv[i]
         yv[i] = x < T(min_dist) ? one(T) : exp(-(x - T(min_dist)) / T(spread))
     end
+    
+    tol = T === Float32 ? T(1e-6) : T(1e-10)
 
     a = one(T)
     b = one(T)
@@ -167,7 +169,7 @@ function fit_ab(::Type{T}=Float64, spread::Real=1.0, min_dist::Real=0.1) where {
         b -= s[2]
         a = max(a, T(1e-8))
         b = max(b, T(1e-4))
-        norm(s) < T(1e-10) && break
+        norm(s) < tol && break
     end
 
     return a, b
@@ -191,39 +193,50 @@ end
 end
 
 function smooth_knn(
-    d::AbstractVector{<:Real};
+    d::AbstractVector{T};
     k::Int,
-    local_connectivity::Real=1.0,
-    tol::Real=1e-5,
-    maxiter::Int=64,
-)
-    dc = sort(Float64.(d[1:k]))
-    lc = Float64(local_connectivity)
+    local_connectivity::Real = 1.0,
+    tol::Real = 1e-5,
+    maxiter::Int = 64,
+) where {T<:AbstractFloat}
+
+    dc = sort(collect(@view d[1:k]))
+    lc = T(local_connectivity)
+
     il = floor(Int, lc)
-    fr = lc - il
+    fr = lc - T(il)
 
-    rho = lc <= 0 ? 0.0 :
-          il <= 0 ? (fr > 0 ? fr * dc[1] : 0.0) :
-          il >= k ? dc[k] :
-          dc[il] + fr * (dc[min(il + 1, k)] - dc[il])
+    rho =
+        lc <= zero(T) ? zero(T) :
+        il <= 0 ? (fr > zero(T) ? fr * dc[1] : zero(T)) :
+        il >= k ? dc[k] :
+        dc[il] + fr * (dc[min(il + 1, k)] - dc[il])
 
-    target = log2(k)
-    lo = 1e-12
-    hi = max(maximum(dc) - rho, 1e-3)
+    target = log2(T(k))
+    lo = T(1e-12)
+    hi = max(maximum(dc) - rho, T(1e-3))
     sig = hi
+    tolf = T(tol)
 
     for _ in 1:maxiter
-        sig = 0.5 * (lo + hi)
-        s = 0.0
+        sig = T(0.5) * (lo + hi)
+        s = zero(T)
+
         @inbounds for t in 1:k
             x = dc[t] - rho
-            s += x > 0 ? exp(-x / sig) : 1.0
+            s += x > zero(T) ? exp(-x / sig) : one(T)
         end
-        abs(s - target) < tol && break
-        s > target ? (hi = sig) : (lo = sig)
+
+        abs(s - target) < tolf && break
+
+        if s > target
+            hi = sig
+        else
+            lo = sig
+        end
     end
 
-    return rho, max(sig, 1e-12)
+    return rho, max(sig, T(1e-12))
 end
 
 function fuzzy_graph(
@@ -1766,10 +1779,9 @@ function linesearch!(
     )
 end
 
-
 function build_umap_graph(
     X::AbstractMatrix{<:Real};
-    T::Type{<:AbstractFloat}=Float64,
+    T::Type{<:AbstractFloat}=Float32,
     k::Int=15,
     lc::Real=1.0,
     graph_backend::Symbol=:julia,
@@ -2027,10 +2039,10 @@ end
 function sparse_newton_optimize(
     X::AbstractMatrix{<:Real},
     E::Edges;
-    T::Type{<:AbstractFloat} = Float64,
+    T::Type{<:AbstractFloat} = Float32,
     device::Symbol = :cpu,
 
-    init::Symbol = :spectral,
+    init::Symbol = :pca,
     init_scale::Real = 1e-4,
     pca_scale::Real = 1e-2,
     spectral_scale::Real = 10.0,
@@ -2048,7 +2060,7 @@ function sparse_newton_optimize(
     gamma::Real = 5.0,
     mu::Real = 0.0,
 
-    maxiter::Int = 35,
+    maxiter::Int = 50,
     amax::Real = 10.0,
     step_cap::Real = Inf,
     cg_tol::Real = 1e-2,
@@ -2056,7 +2068,7 @@ function sparse_newton_optimize(
     warm::Bool = true,
     gtol::Real = 1e-6,
     eps0::Real = 1e-3,
-    mu_rel::Real = 1e-2,
+    mu_rel::Real = 1e-4,
     mu_min::Real = 1e-10,
     mu_max::Real = 1e2,
     d2_floor::Real = 1e-12,
@@ -2535,10 +2547,10 @@ end
 
 function sparse_newton(
     X::AbstractMatrix{<:Real};
-    T::Type{<:AbstractFloat} = Float64,
+    T::Type{<:AbstractFloat} = Float32,
     device::Symbol = :cpu,
 
-    init::Symbol = :spectral,
+    init::Symbol = :pca,
     init_scale::Real = 1e-4,
     pca_scale::Real = 1e-2,
     spectral_scale::Real = 10.0,
@@ -2557,7 +2569,7 @@ function sparse_newton(
     mu::Real = 0.0,
 
     lc::Real = 1.0,
-    maxiter::Int = 35,
+    maxiter::Int = 50,
     amax::Real = 10.0,
     step_cap::Real = Inf,
     cg_tol::Real = 1e-2,
@@ -2565,7 +2577,7 @@ function sparse_newton(
     warm::Bool = true,
     gtol::Real = 1e-6,
     eps0::Real = 1e-3,
-    mu_rel::Real = 1e-2,
+    mu_rel::Real = 1e-4,
     mu_min::Real = 1e-10,
     mu_max::Real = 1e2,
     d2_floor::Real = 1e-12,

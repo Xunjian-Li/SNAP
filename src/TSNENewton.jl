@@ -1666,7 +1666,7 @@ end
 
 function build_tsne_graph(
     Xf::AbstractMatrix{<:Real};
-    T::Type{<:AbstractFloat} = Float64,
+    T::Type{<:AbstractFloat} = Float32,
     k::Union{Nothing,Int} = nothing,
     perplexity::Real = 30.0,
     graph_backend::Symbol = :julia,
@@ -1785,7 +1785,7 @@ end
 function sparse_newton_tsne_optimize(
     Xf_in::AbstractMatrix{<:Real},
     E_attr_in::Edges;
-    T::Type{<:AbstractFloat}          = Float64,
+    T::Type{<:AbstractFloat}          = Float32,
     device::Symbol                    = :cpu,
 
     init::Symbol                      = :pca,
@@ -2303,7 +2303,7 @@ end
 
 function sparse_newton_tsne(
     X::AbstractMatrix{<:Real};
-    T::Type{<:AbstractFloat}          = Float64,
+    T::Type{<:AbstractFloat}          = Float32,
     device::Symbol                    = :cpu,
 
     init::Symbol                      = :random,
