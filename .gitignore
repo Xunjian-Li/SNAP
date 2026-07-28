@@ -38,3 +38,9 @@ Figure*.pdf
 
 # Accidental temporary directory
 ~/
+
+# Local datasets and experiment outputs
+Dataset/
+*.mat
+UMAP_mouse.png
+Xenium_umap.png
