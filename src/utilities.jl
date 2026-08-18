@@ -875,14 +875,9 @@ function fitsne_build_sparse_P(
     n_trees::Int = 50,
     search_k::Int = -1,
     nthreads::Int = 0,
-    fitsne_bin::String,
     log_mode::Symbol = :rewrite,
     log_context::NamedTuple = (;),
 )
-    fitsne_bin_abs = abspath(fitsne_bin)
-    (isempty(fitsne_bin_abs) || !isfile(fitsne_bin_abs)) &&
-        error("fitsne_bin not found: $fitsne_bin_abs")
-
     knn_algo_i =
         knn_algo === :annoy ? 1 :
         knn_algo === :vp    ? 2 :
@@ -991,7 +986,7 @@ function fitsne_build_sparse_P(
     end
 
     cd(tmpdir) do
-        cmd = `$fitsne_bin_abs 0.1.0 data.dat result.dat $nthreads`
+        cmd = `$(SNAPUtils_jll.fast_tsne()) $() data.dat result.dat $nthreads`
 
         if log_mode == :silent
             run(pipeline(cmd, stdout = devnull, stderr = devnull))
@@ -2798,7 +2793,6 @@ function sne_kl(
     repulsive_method::Symbol = :fft,   # :exact | :bh | :fft
     theta::Real = 0.5,
     use_fitsne_P::Bool = true,
-    fitsne_bin::String = _default_fitsne_bin(),
     fitsne_knn_algo::Symbol = :annoy,
     fitsne_nthreads::Int = 0,
     fitsne_n_trees::Int = 50,
@@ -2855,7 +2849,6 @@ function sne_kl(
             n_trees = fitsne_n_trees,
             search_k = fitsne_search_k,
             nthreads = fitsne_nthreads,
-            fitsne_bin = fitsne_bin,
             log_mode = :silent,
             log_context = (;),
         )

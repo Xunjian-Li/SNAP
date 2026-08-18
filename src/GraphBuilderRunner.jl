@@ -1,19 +1,7 @@
 module GraphBuilderRunner
 
-export set_graph_builder_exe
+using SNAPUtils_jll
 export build_umap_graph_hnsw_exe, build_tsne_graph_hnsw_exe
-
-function _default_exe_path()
-    name = Sys.iswindows() ? "graph_builder.exe" : "graph_builder"
-    return normpath(joinpath(@__DIR__, "..", "deps", "bin", name))
-end
-
-const DEFAULT_EXE = Ref{String}(_default_exe_path())
-
-function set_graph_builder_exe(path::AbstractString)
-    DEFAULT_EXE[] = abspath(String(path))
-    return DEFAULT_EXE[]
-end
 
 function _read_graph_output_file(path::AbstractString)
     open(path, "r") do io
@@ -82,15 +70,13 @@ end
 
 function build_umap_graph_hnsw_exe(
     X::AbstractMatrix{T};
-    exe::AbstractString      = DEFAULT_EXE[],
     n_neighbors::Integer     = 15,
     nthreads::Integer        = 1,
     rand_seed::Integer       = 42,
     local_connectivity::Real = 1.0,
     set_op_mix_ratio::Real   = 1.0,
 ) where {T<:AbstractFloat}
-    isfile(exe) || error("graph_builder exe not found: $exe")
-
+    exe = SNAPUtils_jll.graph_builder()
     mktempdir() do dir
         input_path  = joinpath(dir, "umap_graph_in.bin")
         output_path = joinpath(dir, "umap_graph_out.bin")
@@ -151,7 +137,6 @@ end
 
 function build_tsne_graph_hnsw_exe(
     X::AbstractMatrix{T};
-    exe::AbstractString   = DEFAULT_EXE[],
     perplexity::Real      = 30.0,
     K::Integer            = 0,
     sigma::Real           = 1.0,
@@ -161,8 +146,7 @@ function build_tsne_graph_hnsw_exe(
     nthreads::Integer     = 1,
     rand_seed::Integer    = 42,
 ) where {T<:AbstractFloat}
-    isfile(exe) || error("graph_builder exe not found: $exe")
-
+    exe = SNAPUtils_jll.graph_builder()
     N = size(X, 1)
     K_use = K > 0 ? K : min(Int(floor(3 * perplexity)), N - 1)
     K_use = max(1, min(K_use, N - 1))
