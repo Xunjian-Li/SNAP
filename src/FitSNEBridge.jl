@@ -5,10 +5,18 @@ using Statistics
 using MultivariateStats
 using Random
 using Printf
+using SNAPUtils_jll
 
 export tsne_sn_c, umap_sn_c
 
 const FAST_TSNE_BINARY_VERSION = "0.1.0"
+
+# Use a single source of truth
+function fast_tsne_cmd(nthreads)
+    global FAST_TSNE_BINARY_VERSION
+    exe = SNAPUtils_jll.fast_tsne()
+    return `$(exe) $FAST_TSNE_BINARY_VERSION data.dat result.dat $nthreads`
+end
 
 learning_rate_auto(n::Int) = max(200.0, n / 12.0)
 
@@ -228,11 +236,10 @@ end
 
 function _run_fast_tsne!(
     tmpdir::String,
-    fitsne_exe::String,
     nthreads_arg::Int,
     envs::Dict{String,String},
 )
-    cmd = `$fitsne_exe $FAST_TSNE_BINARY_VERSION data.dat result.dat $nthreads_arg`
+    cmd = fast_tsne_cmd(nthreads_arg)
 
     flush(stdout)
     flush(stderr)
@@ -281,7 +288,6 @@ function fast_tsne_run(
     min_num_intervals::Int=50,
     n_trees::Int=50,
     search_k::Int=-1,
-    fitsne_bin::Union{Nothing,String}=nothing,
     normalize_X::Bool=true,
     solver::String="sn",
     sn_env::AbstractDict{<:AbstractString,<:AbstractString}=Dict{String,String}(),
@@ -289,9 +295,6 @@ function fast_tsne_run(
     outtype::Union{Nothing,Type}=nothing,
 )
     T = _resolve_outtype(X, outtype)
-
-    fitsne_exe = abspath(expanduser(something(fitsne_bin, _default_fitsne_bin(solver))))
-    isfile(fitsne_exe) || error("fast_tsne binary not found: $fitsne_exe")
 
     reset_timer!(TO)
 
@@ -378,7 +381,6 @@ function fast_tsne_run(
         @ptimeit "run_cpp" begin
             _run_fast_tsne!(
                 tmpdir,
-                fitsne_exe,
                 nthreads_arg,
                 _solver_envs(solver, sn_env, T),
             )
@@ -423,7 +425,6 @@ function tsne_sn_c(
     min_num_intervals::Int = 50,
     n_trees::Int = 50,
     search_k::Int = -1,
-    fitsne_bin::Union{Nothing,String} = nothing,
     exact::Bool = false,
     solver::String = "sn",
 
@@ -478,7 +479,6 @@ function tsne_sn_c(
         min_num_intervals = min_num_intervals,
         n_trees = n_trees,
         search_k = search_k,
-        fitsne_bin = fitsne_bin,
         normalize_X = true,
         exact = exact,
         solver = solver,
@@ -508,7 +508,6 @@ function umap_sn_c(
     min_num_intervals::Int = 50,
     n_trees::Int = 50,
     search_k::Int = -1,
-    fitsne_bin::Union{Nothing,String} = nothing,
     exact::Bool = false,
 
     # UMAP parameters
@@ -572,7 +571,6 @@ function umap_sn_c(
         min_num_intervals = min_num_intervals,
         n_trees = n_trees,
         search_k = search_k,
-        fitsne_bin = fitsne_bin,
         normalize_X = true,
         exact = exact,
         solver = "umap_sn",

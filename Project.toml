@@ -18,6 +18,7 @@ MultivariateStats = "6f286f6a-111f-5878-ab1e-185364afe411"
 NearestNeighbors = "b8a86587-4115-5ab1-83bc-aa920d37bbce"
 Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
 Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+SNAPUtils_jll = "de8e9c37-f86d-5f39-b1e4-9dde1bcfc6a0"
 SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
 Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 TimerOutputs = "a759f4b9-e2f1-59dc-863e-4aeb61b1ea8f"
@@ -37,6 +38,10 @@ MultivariateStats = "0.10.4"
 NearestNeighbors = "0.4.27"
 Printf = "1.11.0"
 Random = "1.11.0"
+SNAPUtils_jll = "0.1.0"
 SparseArrays = "1.12.0"
 Statistics = "1.11.1"
 TimerOutputs = "0.5.29"
+
+[sources]
+SNAPUtils_jll = { url = "https://github.com/alanderos91/SNAPUtils_jll.git", rev = "SNAPUtils-v0.1.0+0" }
